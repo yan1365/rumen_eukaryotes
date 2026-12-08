@@ -3,13 +3,12 @@
 # Author: Ming Yan, The Ohio State University
 import os
 import re
+import gzip
 import time
-import shutil
 import utils
 import glob
 import argparse
 import logging
-import subprocess
 import pandas as pd
 from Bio import SeqIO
 from Bio.SeqIO.FastaIO import SimpleFastaParser
@@ -110,10 +109,17 @@ parser.add_argument(
 args = parser.parse_args()
 
 
+def open_fasta(path):
+    """Plain or gzipped (.gz) FASTA, opened as text."""
+    if path.endswith(".gz"):
+        return gzip.open(path, "rt")
+    return open(path)
+
+
 def fasta_records(path):
     """(id, sequence) for each record, with the same id Bio.SeqIO assigns
     (first word of the header line)."""
-    with open(path) as handle:
+    with open_fasta(path) as handle:
         for title, seq in SimpleFastaParser(handle):
             try:
                 seqid = title.split(None, 1)[0]
@@ -134,12 +140,11 @@ def main():
     to_fasta = args.to_fasta
     input_bin = args.bin
 
-    if input_bin:
-        tmp_dir = f"{output_dir}/tmp"
-
-    else:
-        fasta_filename_trailing_removed = re.search(r"(.*).(fa|fasta|fna)$", fasta_filename).group(1)
-        tmp_dir = os.path.normpath(f"{output_dir}/{fasta_filename_trailing_removed}_GutEuk_tmp")
+    if not input_bin:
+        fasta_name_match = re.search(r"(.*).(fa|fasta|fna)(.gz)?$", fasta_filename)
+        if fasta_name_match is None:
+            parser.error(f"{fasta_filename}: the contigs file must end in .fa, .fasta or .fna (optionally followed by .gz)")
+        fasta_filename_trailing_removed = fasta_name_match.group(1)
 
 
     threads = args.threads
@@ -166,17 +171,10 @@ def main():
     logging.basicConfig(filename=os.path.join(logfile), level=logging.INFO, format='%(message)s')
     logging.info(f"{parser.description}")
 
-    # create tmp dir
-    try:
-        os.mkdir(f'{tmp_dir}')
-    except FileExistsError:
-        pass
-
-
     # Each input sequence is cut into 5000 bp fragments (utils.fragment_record),
     # every fragment is classified in stage 1 and, if eukaryotic, in stage 2
     # (utils.classify_stream). Fragments are streamed through the worker
-    # processes in chunks, so nothing is written to tmp_dir.
+    # processes in chunks; no temporary files are written.
     # The calls below combine the fragment labels of each sequence/bin by the
     # majority rule.
 
@@ -246,29 +244,23 @@ def main():
             final_output.loc[list(final_output.query("stage1_prediction == 'undetermined'").index), "stage2_confidence"] = 0
         return final_output
 
-    def bin_decisions(tmp_dir, bin_stage1, bin_stage2):
-        """bin_stage*: {bin: [DataFrame(seq, predict)]}; the list is empty for a
-        bin with no fragment (no sequence >= min_len)."""
-        bin_list = []
+    def bin_decisions(bin_list, bin_stage1, bin_stage2):
+        """bin_stage1 / bin_stage2: {bin: [stage-1 / stage-2 fragment labels]};
+        a bin with no sequence >= min_len has no entry."""
         stage1_predict = []
         stage2_predict = []
         stage1_confidence = []
         stage2_confidence = []
-        for _ in glob.glob(f"{tmp_dir}/*"):
-            Bin = _.split("/")[-1]
-            bin_list.append(Bin)
-            stage1_df_list = []
-            stage2_df_list = []
+        for Bin in bin_list:
+            stage1_labels = bin_stage1.get(Bin, [])
+            stage2_labels = bin_stage2.get(Bin, [])
 
-            for stage1_out in bin_stage1.get(Bin, []):
-                stage1_df_list.append(stage1_out)
-                stage1_df = pd.concat(stage1_df_list)
-            if len(stage1_df) == 0:
+            if len(stage1_labels) == 0:
                 logging.info(f"{Bin} does not have any contig that is longer than the minimal contig length")
                 stage1_predict.append("NA")
                 stage1_confidence.append("NA")
             else:
-                eukaryotes_percent = len(stage1_df.query('predict == "eukaryotes"'))/len(stage1_df)
+                eukaryotes_percent = stage1_labels.count("eukaryotes")/len(stage1_labels)
                 prokaryotes_percent = 1 - eukaryotes_percent
                 if eukaryotes_percent > prokaryotes_percent:
                     if eukaryotes_percent > s1:
@@ -296,15 +288,13 @@ def main():
                 stage2_confidence.append("NA")
 
             else:
-                for stage2_out in bin_stage2.get(Bin, []):
-                    stage2_df_list.append(stage2_out)
-                    stage2_df = pd.concat(stage2_df_list)
-                if len(stage2_df) == 0:
+                if len(stage2_labels) == 0:
                     stage2_predict.append("NA")
                     stage2_confidence.append("NA")
 
                 else:
-                    fungi_percent = len(stage2_df.query('predict == "fungi"'))/len(stage1_df)
+                    # share among the bin's eukaryotic fragments (the ones classified in stage 2)
+                    fungi_percent = stage2_labels.count("fungi")/len(stage2_labels)
                     protozoa_percent = 1 - fungi_percent
 
                     if fungi_percent > protozoa_percent:
@@ -341,63 +331,40 @@ def main():
             with open(f"{output_dir}/{fasta_filename_trailing_removed}_GutEuk_eukaryotes.fasta", "w") as eukaryotes_out:
                 with open(f"{output_dir}/{fasta_filename_trailing_removed}_GutEuk_protozoa.fasta", "w") as protozoa_out:
                     with open(f"{output_dir}/{fasta_filename_trailing_removed}_GutEuk_fungi.fasta", "w") as fungi_out:
-                        records = SeqIO.parse(f"{input_fasta}", "fasta")
-                        for record in records:
-                            if record.id in prokaryotes:
-                                SeqIO.write(record, prokaryotes_out, "fasta")
-                            elif record.id in eukaryotes:
-                                SeqIO.write(record, eukaryotes_out, "fasta")
-                                if record.id in protozoa:
-                                     SeqIO.write(record, protozoa_out, "fasta")
-                                elif record.id in fungi:
-                                     SeqIO.write(record, fungi_out, "fasta")
+                        with open_fasta(input_fasta) as handle:
+                            for record in SeqIO.parse(handle, "fasta"):
+                                if record.id in prokaryotes:
+                                    SeqIO.write(record, prokaryotes_out, "fasta")
+                                elif record.id in eukaryotes:
+                                    SeqIO.write(record, eukaryotes_out, "fasta")
+                                    if record.id in protozoa:
+                                         SeqIO.write(record, protozoa_out, "fasta")
+                                    elif record.id in fungi:
+                                         SeqIO.write(record, fungi_out, "fasta")
 
 
 
     prediction_start = time.time()
     if input_bin:
-        Bins = glob.glob(f"{input_fasta}/*.fa") + glob.glob(f"{input_fasta}/*.fasta") + glob.glob(f"{input_fasta}/*.fna")
-        for Bin in Bins:
-            bin_basename = re.search(r"(.*).(fa|fasta|fna)$", Bin.split("/")[-1]).group(1)
-            try:
-                os.mkdir(f"{tmp_dir}/{bin_basename}")
-            except FileExistsError:
-                pass
+        Bins = sorted(glob.glob(f"{input_fasta}/*.fa") + glob.glob(f"{input_fasta}/*.fasta") + glob.glob(f"{input_fasta}/*.fna"))
+        bin_names = [re.search(r"(.*).(fa|fasta|fna)$", Bin.split("/")[-1]).group(1) for Bin in Bins]
 
         def bin_fragments():
-            for bin_fasta in Bins:
-                if bin_fasta.endswith(".fasta"):
-                    bin_fasta_new = bin_fasta.split("/")[-1]
-                else:
-                    bin_fasta_new = re.search(r"(.*).(fa|fna)$", bin_fasta.split("/")[-1]).group(1) + ".fasta"
-                name_base = bin_fasta_new.split(".fasta")[0]
+            for bin_fasta, bin_name in zip(Bins, bin_names):
                 for seqid, seq in fasta_records(bin_fasta):
                     for fid, origin, frag in utils.fragment_record(seqid, seq, min_length):
-                        yield fid, (name_base, origin), frag
+                        yield fid, (bin_name, origin), frag
 
-        rows1, rows2 = {}, {}
-        for fid, (name_base, _), p1, p2 in utils.classify_stream(bin_fragments(), threads):
-            rows1.setdefault(name_base, ([], []))
-            rows2.setdefault(name_base, ([], []))
-            rows1[name_base][0].append(fid); rows1[name_base][1].append(p1)
+        bin_stage1, bin_stage2 = {}, {}
+        for _, (bin_name, _), p1, p2 in utils.classify_stream(bin_fragments(), threads):
+            bin_stage1.setdefault(bin_name, []).append(p1)
             if p2 is not None:
-                rows2[name_base][0].append(fid); rows2[name_base][1].append(p2)
-        bin_stage1 = {b: [pd.DataFrame({"seq": s, "predict": p})] for b, (s, p) in rows1.items()}
-        bin_stage2 = {b: [pd.DataFrame({"seq": s, "predict": p})] for b, (s, p) in rows2.items()}
+                bin_stage2.setdefault(bin_name, []).append(p2)
 
-        bin_level_predict_out = bin_decisions(tmp_dir, bin_stage1, bin_stage2)
+        bin_level_predict_out = bin_decisions(bin_names, bin_stage1, bin_stage2)
         bin_level_predict_out.to_csv(f"{output_dir}/{fasta_filename}_GutEuk_output.csv", index = None)
 
     else:
-        # unzip {input_fasta} if zipped
-        if input_fasta.endswith(".gz"):
-            copy = f"cp {input_fasta} {tmp_dir}"
-            gunzip = f"gunzip {tmp_dir}/{fasta_filename}"
-            subprocess.run(copy, shell=True, check=True, text=True)
-            subprocess.run(gunzip, shell=True, check=True, text=True)
-            fasta_filename = fasta_filename.strip(".gz")
-            input_fasta = os.path.join(tmp_dir, fasta_filename)
-
         seqlength = {}
         def contig_fragments():
             for seqid, seq in fasta_records(input_fasta):
@@ -421,12 +388,6 @@ def main():
 
     prediction_end = time.time()
     logging.info(f"Prediction finished in {prediction_end - prediction_start:.2f} secs")
-
-    # clearn up, remove tmp dir
-    try:
-        shutil.rmtree(f"{tmp_dir}")
-    except Exception as e:
-        print(f"Unexpected error: {e}")
 
     end_time = str(datetime.now()).split('.')[0]
     time_spent_end = time.time()
