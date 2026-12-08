@@ -1,34 +1,33 @@
-import re
-import torch
-import torchvision
-from torch.utils.data import Dataset, DataLoader
-import torch.nn as nn
-import torch.nn.functional as F
-import subprocess
-import math
-import time
-from pathlib import Path
 import os
-import glob
-from Bio import SeqIO
-import numpy as np
-import pandas as pd
+import collections
 import multiprocessing
-import pkg_resources
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
 
 # Author: Ming Yan, The Ohio State University
 
-# preprocessing
+FRAGMENT_SIZE = 5000
+CHUNK_SIZE = 256       # fragments sent to a worker at a time
+
+
+# ---------------------------------------------------------------------------
+# Reference (per-base Python) implementations.
+# Not used by GutEuk.py any more; kept as the definition the vectorised
+# functions below are tested against, and for scripts that import them.
+# ---------------------------------------------------------------------------
 def kmerfrequency(x):
     # return dict of 4,5,6-mer frequency
-    nucle = [1,2,3,4] # represent A,C,G,T 
+    nucle = [1,2,3,4] # represent A,C,G,T
     four_mer = []
     for P1 in nucle:
         for P2 in nucle:
             for P3 in nucle:
                 for P4 in nucle:
                     four_mer.append("".join([str(P1),str(P2),str(P3),str(P4)]))
-    
+
     five_mer = []
     for P1 in nucle:
         for P2 in nucle:
@@ -36,7 +35,7 @@ def kmerfrequency(x):
                 for P4 in nucle:
                     for P5 in nucle:
                         five_mer.append("".join([str(P1),str(P2),str(P3),str(P4),str(P5)]))
-                        
+
     six_mer = []
     for P1 in nucle:
         for P2 in nucle:
@@ -45,15 +44,15 @@ def kmerfrequency(x):
                     for P5 in nucle:
                         for P6 in nucle:
                             six_mer.append("".join([str(P1),str(P2),str(P3),str(P4),str(P5),str(P6)]))
-    
+
     four_mer_dict = {}
     for f in four_mer:
         four_mer_dict[f] = 0
-        
+
     five_mer_dict = {}
     for f in five_mer:
         five_mer_dict[f] = 0
-        
+
     six_mer_dict = {}
     for f in six_mer:
         six_mer_dict[f] = 0
@@ -68,7 +67,7 @@ def kmerfrequency(x):
             kmer_dict_tmp = five_mer_dict
         else:
             kmer_dict_tmp = six_mer_dict
-                    
+
         total_kmers = 0
         myseq = "".join([str(f) for f in x])
         kmers = [myseq[i:i+kmer] for i in range(len(myseq) - (kmer -1))]
@@ -77,15 +76,15 @@ def kmerfrequency(x):
         for kmer in kmers_clean:
             total_kmers += 1
             kmer_dict_tmp[kmer] += 1
-        
+
         for i in kmer_dict_tmp:
             try:
                 kmer_dict_tmp[i] = kmer_dict_tmp[i]/total_kmers
-            except ZeroDivisionError:   
-                pass 
+            except ZeroDivisionError:
+                pass
 
-        _ = {**kmer_dict_tmp, **kmer_fre_dict}   
-        kmer_fre_dict = _       
+        _ = {**kmer_dict_tmp, **kmer_fre_dict}
+        kmer_fre_dict = _
 
     return list(kmer_fre_dict.values())
 
@@ -125,8 +124,8 @@ def one_hot_encode_with_zero_handling(input_array):
 def dna2onehot(X):
     forward = one_hot_encode_with_zero_handling(X)
     return forward
-    
-     
+
+
 def seq2kmerfrequency(X):
     inputs_list = []
 
@@ -141,239 +140,110 @@ def seq2kmerfrequency(X):
 def chop_sequence(seq, fragment_size = 5000, sliding_window = 5000):
     """Chop a sequence into fragments of equal size"""
     return  [seq[i:i+fragment_size] for i in range(0, len(seq), sliding_window)]
-    
-
-def split_fasta(input_fasta, seqlist, tmp_dir, index):
-    """split sequences of a fasta file into files of similar sequence count"""
-    
-    with open(f"{tmp_dir}/input_fasta_int_encoded_{index}.fasta", "w") as outfile:
-        records = SeqIO.parse(input_fasta, "fasta")
-        for record in records:
-            if str(record.id) in seqlist:
-                SeqIO.write(record, outfile, "fasta")
 
 
-def split_fasta_wrapper(args):
-    split_fasta(*args)
+# ---------------------------------------------------------------------------
+# Vectorised preprocessing (bit-identical to the reference functions above)
+# ---------------------------------------------------------------------------
+_NT_LUT = np.zeros(256, dtype=np.uint8)
+for _nt, _code in zip("ACGT", (1, 2, 3, 4)):
+    _NT_LUT[ord(_nt)] = _code
+    _NT_LUT[ord(_nt.lower())] = _code
 
 
-def split_fasta_parallel(input_fasta, tmp_dir, threads):
-    seqlist_to_assign = []
-    total_seqs = []
-    for f in range(threads):
-        seqlist_to_assign.append([])
-
-    records = SeqIO.parse(input_fasta, "fasta")
-    for record in records:
-        total_seqs.append(str(record.id))
-
-    # assign each sequence in total_seqs to each thread
-    for f in range(len(total_seqs)):
-        thread = f % threads
-        seqlist_to_assign[thread].append(total_seqs[f])   
-
-    arg_list = [[input_fasta, seqlist_to_assign[f], tmp_dir, str(f+1).zfill(2)] for f in range(threads)]
-   
-    with multiprocessing.Pool(processes=threads) as pool:
-        pool.map(split_fasta_wrapper, arg_list)
-
-## fasta to int-encoded
-def fasta_int_encoded(input_fasta_splited, tmp_dir, min_length):
-    seq_origin = {}
-    index = input_fasta_splited.split(".fasta")[0].split("_")[-1]
-
-    with open(f"{tmp_dir}/input_fasta_int_encoded_{index}.csv", "w") as handle:
-        records = SeqIO.parse(f"{tmp_dir}/{input_fasta_splited}", "fasta")
-        for record in records:
-            seqid = record.id
-            seq = record.seq
-            intencoded = dna2int(seq)
-            if len(intencoded) < min_length:
-                continue
-            elif len(intencoded) <= 5000:
-                # zero-padding on the right to 5000 bp when seq length < 5000
-                for f in range(5000 - len(intencoded)):
-                    intencoded.append(0)
-                seq_origin[str(seqid)] = str(seqid)
-                handle.write(f"{seqid}," +  ",".join([str(f) for f in intencoded]) + "\n")
-            
-            else:
-                # if seq length > 5000, split it into fragments of 5000 bp and give prediction to each fragment 
-                fragments =  len(intencoded) // 5000  
-                if fragments == 1:
-                    intencoded = intencoded[:5000]
-                    seq_origin[str(seqid)] = str(seqid)
-                    handle.write(f"{seqid}," +  ",".join([str(f) for f in intencoded]) + "\n")
-                
-                else:
-                    for f in range(fragments):
-                        intencoded_fragment = intencoded[5000*f:5000*(f+1)]
-                        seqid_new = f"{str(seqid)}_{str(f+1)}"
-                        seq_origin[str(seqid_new)] = str(seqid)
-                        handle.write(f"{seqid_new}," +  ",".join([str(f) for f in intencoded_fragment]) + "\n")
-
-            seq_origin_df = pd.DataFrame.from_dict(seq_origin, orient = "index").reset_index()
-            seq_origin_df.rename(columns = {"index": "seq", 0:'origin'}, inplace = True)
-            seq_origin_df.to_csv(f"{tmp_dir}/seqorigin_{index}.csv", index = None)
-
-def fasta_int_encoded_bin(input_fasta, tmp_dir, min_length):
-    if input_fasta.endswith(".fasta"):
-        bin_fasta_new = input_fasta.split("/")[-1]
-    else:
-        bin_fasta_new =  re.search(r"(.*).(fa|fna)$", input_fasta.split("/")[-1]).group(1) + ".fasta"
-    name_base = bin_fasta_new.split(".fasta")[0]
-    seq_origin = {}
-    name_base = bin_fasta_new.split("/")[-1].split(".fasta")[0]
-
-    with open(f"{tmp_dir}/{name_base}/{name_base}.csv", "w") as handle:
-        records = SeqIO.parse(f"{input_fasta}", "fasta")
-        for record in records:
-            seqid = record.id
-            seq = record.seq
-            intencoded = dna2int(seq)
-            if len(intencoded) < min_length:
-                continue
-            elif len(intencoded) <= 5000:
-                # zero-padding on the right to 5000 bp when seq length < 5000
-                for f in range(5000 - len(intencoded)):
-                    intencoded.append(0)
-                seq_origin[str(seqid)] = str(seqid)
-                handle.write(f"{seqid}," +  ",".join([str(f) for f in intencoded]) + "\n")
-            
-            else:
-                # if seq length > 5000, split it into fragments of 5000 bp and give prediction to each fragment 
-                fragments =  len(intencoded) // 5000  
-                if fragments == 1:
-                    intencoded = intencoded[:5000]
-                    seq_origin[str(seqid)] = str(seqid)
-                    handle.write(f"{seqid}," +  ",".join([str(f) for f in intencoded]) + "\n")
-                
-                else:
-                    for f in range(fragments):
-                        intencoded_fragment = intencoded[5000*f:5000*(f+1)]
-                        seqid_new = f"{str(seqid)}_{str(f+1)}"
-                        seq_origin[str(seqid_new)] = str(seqid)
-                        handle.write(f"{seqid_new}," +  ",".join([str(f) for f in intencoded_fragment]) + "\n")
-
-            seq_origin_df = pd.DataFrame.from_dict(seq_origin, orient = "index").reset_index()
-            seq_origin_df.rename(columns = {"index": "seq", 0:'origin'}, inplace = True)
-            seq_origin_df.to_csv(f"{tmp_dir}/{name_base}/seqorigin.csv", index = None)
+def encode_fragment(seq):
+    """Integer-encode one fragment (A,C,G,T -> 1..4, anything else -> 0) and
+    zero-pad it on the right to FRAGMENT_SIZE. Same as dna2int + padding."""
+    try:
+        codes = _NT_LUT[np.frombuffer(seq.encode("ascii"), dtype=np.uint8)]
+    except UnicodeEncodeError:
+        codes = np.array(dna2int(seq), dtype=np.uint8)
+    out = np.zeros(FRAGMENT_SIZE, dtype=np.uint8)
+    out[:len(codes)] = codes
+    return out
 
 
-def fasta_int_encoded_wrapper(args):
-    fasta_int_encoded(*args)
+_KMER_COLUMNS = {6: (0, 4096), 5: (4096, 5120), 4: (5120, 5376)}
 
-def fasta_int_encoded_parellel(tmp_dir, threads, min_length):        
-    int_encoded_fasta = glob.glob(f"{tmp_dir}/input_fasta_int_encoded*.fasta")
-    if threads == 1:
-        fasta_filename = os.path.basename(int_encoded_fasta[0])
-        fasta_int_encoded(fasta_filename, tmp_dir, min_length)
 
-    else:
-        fasta_filename_list = [os.path.basename(f) for f in int_encoded_fasta]
-        args_list = [[fasta_filename_list[f], tmp_dir, min_length] for f in range(len(fasta_filename_list))]
+def kmer_frequency_batch(X):
+    """Vectorised seq2kmerfrequency: rows of X (int codes 0-4) ->
+    [6-mer | 5-mer | 4-mer] frequencies (5376 columns), each block in
+    lexicographic ACGT order. k-mers containing a 0 are skipped; a row with
+    no valid k-mer gets all zeros. Same float64 division as the reference,
+    returned as float32 (what the models are fed). One row at a time, so the
+    working arrays stay in cache."""
+    X = np.asarray(X)
+    B, L = X.shape
+    out = np.zeros((B, 5376), dtype=np.float64)
+    digits = X.astype(np.int32) - 1
+    bases_ok = X > 0
+    for b in range(B):
+        d, okb = digits[b], bases_ok[b]
+        for k in (4, 5, 6):
+            n = L - k + 1
+            if k == 4:
+                code = d[:n] * 64 + d[1:n + 1] * 16 + d[2:n + 2] * 4 + d[3:n + 3]
+                ok = okb[:n] & okb[1:n + 1] & okb[2:n + 2] & okb[3:n + 3]
+            else:  # extend the (k-1)-mer starting at the same position by one base
+                code = code[:n] * 4 + d[k - 1:k - 1 + n]
+                ok = ok[:n] & okb[k - 1:k - 1 + n]
+            total = int(ok.sum())
+            if total:
+                start, end = _KMER_COLUMNS[k]
+                out[b, start:end] = np.bincount(code[ok], minlength=4 ** k) / total
+    return out.astype(np.float32)
 
-        with multiprocessing.Pool(processes=threads) as pool:
-            pool.map(fasta_int_encoded_wrapper, args_list)
 
-# preprocessing, bins as input
-def preprocessing_bin(bin_fasta, tmp_dir, min_length):
-    if bin_fasta.endswith(".fasta"):
-        bin_fasta_new = bin_fasta.split("/")[-1]
-    else:
-        bin_fasta_new = re.search(r"(.*).(fa|fna)$", bin_fasta.split("/")[-1]).group(1) + ".fasta"
-    name_base = bin_fasta_new.split(".fasta")[0]
-    fasta_int_encoded_bin(bin_fasta, f"{tmp_dir}", min_length)
-    int_encoded_to_array(f"{tmp_dir}/{name_base}/{name_base}.csv", f"{tmp_dir}/{name_base}")
+_BASES = np.arange(1, 5, dtype=np.uint8)
 
-def preprocessing_bin_wrapper(args):
-    preprocessing_bin(*args)
 
-def preprocessing_bin_parellel(bin_fasta, tmp_dir, min_length, threads):        
-    args_list = [[bin_fasta[f], tmp_dir, min_length] for f in range(len(bin_fasta))]
-    with multiprocessing.Pool(processes=threads) as pool:
-        pool.map(preprocessing_bin_wrapper, args_list)
+def onehot_fragment(x):
+    """dna2onehot for one fragment: (L,) int codes -> (L, 4) float32; 0 -> all zeros."""
+    return (x[:, None] == _BASES).astype(np.float32)
 
-# int-encoded to npz
-def int_encoded_to_array(int_encoded_csv, tmp_dir):  
-    # convert int-encoded csv to kmerfre array and onehot-encoded array
-    # the resultant arrays could be used for prediction
 
-    # check number of input sequence, distribute input if n_seqs > 5000
-    demand = f"cat {int_encoded_csv}|wc -l"
-    check_n_seqs = subprocess.run(demand, shell=True, stdout=subprocess.PIPE, text=True)
-    n_seqs = int(check_n_seqs.stdout.strip())
+def fragment_record(seqid, seq, min_length):
+    """Split one sequence into (fragment_id, origin, subsequence) exactly as
+    GutEuk always has: skip if shorter than min_length; <= 5000 bp -> one
+    zero-padded fragment; > 5000 bp -> floor(len/5000) fragments of 5000 bp
+    (named <id>_1, <id>_2, ...), or just the first 5000 bp if there is only
+    one; the remainder is dropped."""
+    seqid = str(seqid)
+    L = len(seq)
+    if L < min_length:
+        return []
+    if L <= FRAGMENT_SIZE:
+        return [(seqid, seqid, seq)]
+    n = L // FRAGMENT_SIZE
+    if n == 1:
+        return [(seqid, seqid, seq[:FRAGMENT_SIZE])]
+    return [(f"{seqid}_{f + 1}", seqid, seq[FRAGMENT_SIZE * f:FRAGMENT_SIZE * (f + 1)])
+            for f in range(n)]
 
-    n_files = math.ceil(n_seqs/5000)
-    for f in range(n_files):
-        df = pd.read_csv(int_encoded_csv, header = None, skiprows=f*5000 , nrows=5000)
-        csv_filename = os.path.basename(int_encoded_csv)
-        index = csv_filename.split(".csv")[0].split("_")[-1]
-        index_full = f"{index}_{str(f+1).zfill(2)}"
-        ids = np.array(df.iloc[:,0])
-        df = df.iloc[:,1:]
-        x = np.array(df)
-        dna_forward = dna2onehot(x)
-        kmerfre = seq2kmerfrequency(x)
 
-        np.savez(f"{tmp_dir}/ids_{index_full}.npz", *ids)    
-        np.savez(f"{tmp_dir}/kmerfre_{index_full}.npz", *kmerfre)
-        np.savez(f"{tmp_dir}/forward_{index_full}.npz", *dna_forward)
-
-def int_encoded_to_array_wrapper(args):
-    int_encoded_to_array(*args)
-
-def save_npz_parellel(tmp_dir, threads):        
-    int_encoded_fasta = glob.glob(f"{tmp_dir}/input_fasta_int_encoded*.csv")
-    args_list = [[int_encoded_fasta[f], tmp_dir] for f in range(len(int_encoded_fasta))]
-    with multiprocessing.Pool(processes=threads) as pool:
-        pool.map(int_encoded_to_array_wrapper, args_list)
-
-# load data
-def load_npz(tmp_dir, index):
-
-    forward_npz = np.load(f"{tmp_dir}/forward_{index}.npz")
-    ids_npz = np.load(f"{tmp_dir}/ids_{index}.npz", allow_pickle=True)
-    kmerfre_npz = np.load(f"{tmp_dir}/kmerfre_{index}.npz")
-    
-    forward_list = []
-    ids_list = []
-    kmerfre_list = []
-    
-    for i in forward_npz.files:
-        forward_list.append(forward_npz[i])
-    for i in ids_npz.files:
-        ids_list.append(ids_npz[i])
-    for i in kmerfre_npz.files:
-        kmerfre_list.append(kmerfre_npz[i])
-        
-
-    forward_torch = torch.tensor(np.stack(forward_list, axis = 0)).to(torch.float32)   
-    ids_np = np.stack(ids_list, axis = 0)
-    kmerfre_torch = torch.tensor(np.stack(kmerfre_list, axis = 0)).to(torch.float32)
-
-    return forward_torch, kmerfre_torch, ids_np
-
+# ---------------------------------------------------------------------------
 # model architecture
+# ---------------------------------------------------------------------------
 class model_kmerfre(nn.Module):
     def __init__(self):
         super().__init__()
         self.BATCH = 1
-        
+
 
         self.fc = nn.Sequential(
-            nn.Linear(5376, 1024),    
+            nn.Linear(5376, 1024),
             nn.ReLU(),
-            nn.Dropout(p=0.5), 
+            nn.Dropout(p=0.5),
             nn.Linear(1024, 256),
             nn.ReLU(),
-            nn.Dropout(p=0.5), 
+            nn.Dropout(p=0.5),
             nn.Linear(256, 48),
             nn.ReLU(),
-            nn.Dropout(p=0.5), 
-            nn.Linear(48, 2)            
+            nn.Dropout(p=0.5),
+            nn.Linear(48, 2)
         )
-        
+
 
     def forward(self, kmerfre):
         x = self.fc(kmerfre.view(1,-1))
@@ -383,12 +253,12 @@ class model_cnn(nn.Module):
     def __init__(self):
         super().__init__()
         self.BATCH = 1
-        
+
         self.conv = nn.Sequential(
             nn.Conv2d(1, 32, (6, 4)), #tune
             nn.ReLU(),
             nn.Flatten(start_dim=2),
-            nn.Conv1d(32, 64, 3), 
+            nn.Conv1d(32, 64, 3),
             nn.ReLU(),
             nn.MaxPool1d(3),  # tune
             nn.BatchNorm1d(64),
@@ -401,137 +271,128 @@ class model_cnn(nn.Module):
             nn.AdaptiveAvgPool1d(1),
             nn.Flatten()
         )
-        
+
         self.fc = nn.Sequential(
-            nn.Linear(256, 64),    
+            nn.Linear(256, 64),
             nn.ReLU(),
-            nn.Dropout(p=0.5), 
+            nn.Dropout(p=0.5),
             nn.Linear(64, 8),
             nn.ReLU(),
             nn.Dropout(p=0.5),
-            nn.Linear(8, 2)            
+            nn.Linear(8, 2)
         )
 
     def forward(self, dna_forward):
-        cnn_forward = self.conv(dna_forward)        
+        cnn_forward = self.conv(dna_forward)
         x = self.fc(cnn_forward)
         return x
 
-# predict stage1 
-def predict_stage1(forward_torch, kmerfre_torch, ids_np):
 
-    prediction = []
-    ID_list = []
-    file_path = os.path.dirname(__file__)
+# ---------------------------------------------------------------------------
+# prediction
+# ---------------------------------------------------------------------------
+STAGE_LABELS = {1: ("prokaryotes", "eukaryotes"), 2: ("fungi", "protozoa")}
+_MODELS = None
 
-    kmerfre = f"{file_path}/model/stage1-kmerfre.pth"
-    cnn = f"{file_path}/model/stage1-cnn.pth"
-    model_path_kmerfre = Path(kmerfre)
-    model_path_cnn = Path(cnn)
+
+def load_models(stage):
+    file_path = os.path.dirname(os.path.abspath(__file__))
     kmerfre = model_kmerfre()
     cnn = model_cnn()
-    checkpoint_kmerfre = torch.load(model_path_kmerfre)
-    checkpoint_cnn = torch.load(model_path_cnn)
-    kmerfre.load_state_dict(checkpoint_kmerfre['model'])
-    cnn.load_state_dict(checkpoint_cnn['model'])
+    kmerfre.load_state_dict(torch.load(Path(f"{file_path}/model/stage{stage}-kmerfre.pth"))['model'])
+    cnn.load_state_dict(torch.load(Path(f"{file_path}/model/stage{stage}-cnn.pth"))['model'])
     kmerfre.eval()
     cnn.eval()
+    return kmerfre, cnn
 
+
+def init_worker():
+    """Load both stages once per process. One intra-op thread per process:
+    parallelism comes from the worker processes, and a fixed thread count
+    keeps the floating-point results identical on any machine."""
+    global _MODELS
+    torch.set_num_threads(1)
+    _MODELS = {1: load_models(1), 2: load_models(2)}
+
+
+def predict_fragments(stage, X, kmerfre_torch, index):
+    """Same per-fragment (batch size 1) forward passes as before; the label is
+    the argmax of the mean of the two models' softmax outputs."""
+    kmerfre, cnn = _MODELS[stage]
+    labels = STAGE_LABELS[stage]
+    prediction = []
     with torch.inference_mode():
-
-        for f in range(len(ids_np)):
-            forward_input = forward_torch[f].view(1, 1, 5000, 4)
+        for f in index:
+            forward_input = torch.from_numpy(onehot_fragment(X[f])).view(1, 1, 5000, 4)
             kmerfre_input = kmerfre_torch[f]
-            ID = ids_np[f]
-            
-            y_ce_cnn = cnn(forward_input) 
+
+            y_ce_cnn = cnn(forward_input)
             y_pred_cnn = torch.softmax(y_ce_cnn, dim=1)
             prediction_cnn = y_pred_cnn.detach().numpy()[0]
-            
-            y_ce_kmerfre = kmerfre(kmerfre_input) 
+
+            y_ce_kmerfre = kmerfre(kmerfre_input)
             y_pred_kmerfre = torch.softmax(y_ce_kmerfre, dim=1)
             prediction_kmerfre = y_pred_kmerfre.detach().numpy()[0]
 
-            ID_list.append(ID)
             predict = (prediction_cnn + prediction_kmerfre)/2
-            predict = predict.argmax().item()
-            
-            if predict == 0:
-                prediction.append("prokaryotes")
-            else:
-                prediction.append("eukaryotes")
-    
-    stage1_res = pd.DataFrame.from_dict({"seq":ID_list, "predict":prediction})
-    return stage1_res  
+            prediction.append(labels[predict.argmax().item()])
+    return prediction
 
 
-# predict stage2
-def predict_stage2(forward_np, kmerfre_np, ids_np, index_proceed_stage2):
+def classify_chunk(chunk):
+    """chunk: list of (fragment_id, origin, subsequence).
+    Returns (stage1 labels, stage2 labels) for the chunk; stage2 is None for
+    fragments called prokaryotic in stage 1."""
+    if _MODELS is None:
+        init_worker()
+    X = np.stack([encode_fragment(seq) for _, _, seq in chunk])
+    kmerfre_torch = torch.from_numpy(kmer_frequency_batch(X))
 
-    prediction = []
-    ID_list = []
-    file_path = os.path.dirname(__file__)
-
-    kmerfre = f"{file_path}/model/stage2-kmerfre.pth"
-    cnn = f"{file_path}/model/stage2-cnn.pth"
-    model_path_kmerfre = Path(kmerfre)
-    model_path_cnn = Path(cnn)
-    kmerfre = model_kmerfre()
-    cnn = model_cnn()
-    checkpoint_kmerfre = torch.load(model_path_kmerfre)
-    checkpoint_cnn = torch.load(model_path_cnn)
-    kmerfre.load_state_dict(checkpoint_kmerfre['model'])
-    cnn.load_state_dict(checkpoint_cnn['model'])
-    kmerfre.eval()
-    cnn.eval()
-
-    with torch.inference_mode():
-
-        for f in index_proceed_stage2:
-            forward_input = forward_np[f].view(1, 1, 5000, 4)
-            kmerfre_input = kmerfre_np[f]
-            ID = ids_np[f]
-            
-            # 1. Forward pass
-            y_ce_cnn = cnn(forward_input) 
-            y_pred_cnn = torch.softmax(y_ce_cnn, dim=1)
-            prediction_cnn = y_pred_cnn.detach().numpy()[0]
-            
-            y_ce_kmerfre = kmerfre(kmerfre_input) 
-            y_pred_kmerfre = torch.softmax(y_ce_kmerfre, dim=1)
-            prediction_kmerfre = y_pred_kmerfre.detach().numpy()[0]
-
-            ID_list.append(ID)
-            predict = (prediction_cnn + prediction_kmerfre)/2
-            predict = predict.argmax().item()
-            
-            if predict == 0:
-                prediction.append("fungi")
-            else:
-                prediction.append("protozoa")
-    
-    stage2_res = pd.DataFrame.from_dict({"seq":ID_list, "predict":prediction})
-    return stage2_res  
-
-def predict(tmp_dir, index):
-    forward_np, kmerfre_np, ids_np =  load_npz(tmp_dir, index)
-    stage1_res = predict_stage1(forward_np, kmerfre_np, ids_np)
-    index_proceed_stage2 = np.array(stage1_res.query('predict == "eukaryotes"').index)
-    stage2_res = predict_stage2(forward_np, kmerfre_np, ids_np, index_proceed_stage2)
-    stage1_res.to_csv(f"{tmp_dir}/input_fasta_{index}_stage1_out.csv", index = None)
-    stage2_res.to_csv(f"{tmp_dir}/input_fasta_{index}_stage2_out.csv", index = None)
-
-def prediction_bin(tmp_dir):
-    indexs = [f.split("forward_")[1].split(".npz")[0] for f in glob.glob(f"{tmp_dir}/forward*.npz")]
-    for index in indexs:
-        predict(tmp_dir, index)
-        
-def prediction_bin_wrapper(args):
-    prediction_bin(*args)
+    stage1 = predict_fragments(1, X, kmerfre_torch, range(len(chunk)))
+    euk = [i for i, p in enumerate(stage1) if p == "eukaryotes"]
+    stage2 = [None] * len(chunk)
+    for i, p in zip(euk, predict_fragments(2, X, kmerfre_torch, euk)):
+        stage2[i] = p
+    return stage1, stage2
 
 
-def prediction_bin_parellel(tmp_dir, threads):        
-    tmp_dir_list = glob.glob(f"{tmp_dir}/*")
-    args_list = [[tmp_dir_list[f]] for f in range(len(tmp_dir_list))]
-    with multiprocessing.Pool(processes=threads) as pool:
-        pool.map(prediction_bin_wrapper, args_list)
+def chunked(fragments, size=CHUNK_SIZE):
+    chunk = []
+    for frag in fragments:
+        chunk.append(frag)
+        if len(chunk) == size:
+            yield chunk
+            chunk = []
+    if chunk:
+        yield chunk
+
+
+def classify_stream(fragments, threads):
+    """Classify a stream of (fragment_id, origin, subsequence), yielding
+    (fragment_id, origin, stage1, stage2) in input order. Chunks run on
+    `threads` worker processes, with at most 2*threads chunks in flight so
+    memory stays flat however large the input is."""
+    chunks = chunked(fragments)
+    if threads <= 1:
+        for chunk in chunks:
+            s1, s2 = classify_chunk(chunk)
+            for (fid, origin, _), p1, p2 in zip(chunk, s1, s2):
+                yield fid, origin, p1, p2
+        return
+
+    with multiprocessing.Pool(processes=threads, initializer=init_worker) as pool:
+        pending = collections.deque()
+        for chunk in chunks:
+            pending.append(([(fid, origin) for fid, origin, _ in chunk],
+                            pool.apply_async(classify_chunk, (chunk,))))
+            while len(pending) >= 2 * threads:
+                yield from _drain(pending.popleft())
+        while pending:
+            yield from _drain(pending.popleft())
+
+
+def _drain(item):
+    ids, res = item
+    s1, s2 = res.get()
+    for (fid, origin), p1, p2 in zip(ids, s1, s2):
+        yield fid, origin, p1, p2
